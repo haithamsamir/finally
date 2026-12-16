@@ -133,8 +133,8 @@ MASSIVE_API_KEY=
 LLM_MOCK=false
 
 # Optional: SQLite file path. Default: ../db/finally.db (relative to backend/)
-# The Dockerfile sets this to /app/db/finally.db
-DB_PATH=
+# Leave commented out: a value here overrides the Dockerfile's /app/db/finally.db
+# DB_PATH=
 ```
 
 ### Behavior
@@ -142,6 +142,7 @@ DB_PATH=
 - If `MASSIVE_API_KEY` is set and non-empty → backend uses Massive REST API for market data
 - If `MASSIVE_API_KEY` is absent or empty → backend uses the built-in market simulator
 - If `LLM_MOCK=true` → backend returns deterministic mock LLM responses (see §9); `OPENROUTER_API_KEY` is not needed
+- If `DB_PATH` is absent or empty → backend uses `../db/finally.db` relative to `backend/`, which is `/app/db/finally.db` in Docker (§11), so a blank value never points SQLite at a temporary database
 - `.env` lives in the project root. In Docker it is passed with `--env-file`; for local runs the backend loads it with `python-dotenv`
 
 ---
@@ -263,7 +264,7 @@ All tables include a `user_id` column defaulting to `"default"` (in `users_profi
 - `price` REAL
 - `executed_at` TEXT (ISO timestamp)
 
-**portfolio_snapshots** — Portfolio value over time (for P&L chart). Recorded once at startup, every 30 seconds by a background task, and immediately after each trade execution. No pruning (~2,880 rows/day is fine for SQLite).
+**portfolio_snapshots** — Portfolio value over time (for P&L chart). Recorded once at startup, every 30 seconds by a background task, and immediately after each trade execution. A snapshot is skipped while any holding has no price, so a quote outage never shows up as a loss on the chart. No pruning (~2,880 rows/day is fine for SQLite).
 - `id` TEXT PRIMARY KEY (UUID)
 - `user_id` TEXT (default: `"default"`)
 - `total_value` REAL
@@ -310,8 +311,9 @@ All tables include a `user_id` column defaulting to `"default"` (in `users_profi
 ```json
 {
   "cash_balance": 8095.00,
-  "total_value": 10052.50,
+  "total_value": 10047.50,
   "unrealized_pnl": 47.50,
+  "valuation_complete": true,
   "positions": [
     {
       "ticker": "AAPL",
@@ -326,6 +328,8 @@ All tables include a `user_id` column defaulting to `"default"` (in `users_profi
 }
 ```
 
+A held ticker can lack a price (e.g. Massive's first poll failed). Its `current_price`, `market_value`, `unrealized_pnl` and `pnl_percent` are then `null`, it is left out of `total_value` and `unrealized_pnl`, and `valuation_complete` is `false`.
+
 `POST /api/portfolio/trade` — request `{"ticker": "AAPL", "quantity": 10, "side": "buy"}`. Success returns the executed trade:
 
 ```json
@@ -334,12 +338,12 @@ All tables include a `user_id` column defaulting to `"default"` (in `users_profi
 
 Trade rules:
 - `quantity` is rounded to 4 decimal places and must then be > 0; the held quantity is also rounded to 4 decimal places after each trade, so selling everything leaves exactly zero
-- A ticker not on the watchlist is added to it automatically before the trade executes (same validation as `POST /api/watchlist`)
+- On a buy, a ticker not on the watchlist is added to it automatically before the trade executes (same validation as `POST /api/watchlist`). A sell never adds to the watchlist, so selling an unwatched holding to zero stops tracking it (§6)
 - The ticker must then have a price in the cache; otherwise 400 `"No price available for X"`. With the simulator a newly added ticker is priced immediately; with Massive it fails until the next poll, but the ticker stays on the watchlist so a retry works
 - Buy: requires `cash_balance >= quantity × price`; new `avg_cost` = weighted average of old and new
 - Sell: requires `quantity <= held quantity`; `avg_cost` unchanged; the position row is deleted when quantity reaches zero
 - The checks and all writes for a trade (cash, position, trade log, snapshot) run in one SQLite write transaction (`BEGIN IMMEDIATE`), so simultaneous trades cannot overspend or oversell. Manual and chat trades share the same function
-- The automatic watchlist add happens before that transaction, so the ticker stays on the watchlist even if the trade is rejected
+- The automatic watchlist add happens before that transaction, so the ticker stays on the watchlist even if the buy is rejected
 - Each trade records a portfolio snapshot
 
 `GET /api/portfolio/history`:
@@ -484,7 +488,7 @@ The frontend is a single-page application with a dense, terminal-inspired layout
 - **Positions table** — tabular view of all positions: ticker, quantity, avg cost, current price, unrealized P&L, % change
 - **Trade bar** — simple input area: ticker field, quantity field, buy button, sell button. Market orders, instant fill. API errors are shown inline.
 - **AI chat panel** — docked/collapsible sidebar. History restored from `GET /api/chat` on page load. Message input, scrolling conversation history, loading indicator while waiting for LLM response. Each action is shown inline as a confirmation (executed) or error (failed).
-- **Header** — portfolio total value (updating live), connection status indicator, cash balance
+- **Header** — portfolio total value (updating live; marked as incomplete while any holding has no price), connection status indicator, cash balance
 
 ### Data Flow
 
@@ -513,7 +517,7 @@ Stage 1: Node 20 slim
 
 Stage 2: Python 3.12 slim
   - Install uv
-  - Copy backend/
+  - Copy backend/ to /app/backend (so the default ../db/finally.db is /app/db/finally.db)
   - uv sync (install Python dependencies from lockfile)
   - Copy frontend build output into a static/ directory
   - ENV DB_PATH=/app/db/finally.db
@@ -561,8 +565,9 @@ The container is designed to deploy to AWS App Runner, Render, or any container 
 
 **Backend (pytest)**:
 - Market data: simulator generates valid prices, GBM math is correct, Massive API response parsing works, both implementations conform to the abstract interface
-- Portfolio: trade execution logic, weighted average cost, P&L calculations, edge cases (selling more than owned, buying with insufficient cash, selling at a loss, selling to zero including fractional quantities, simultaneous buys cannot overspend, no price available, trading an unwatched ticker adds it to the watchlist)
-- Tracked tickers: removing a held ticker from the watchlist keeps its price; selling an unwatched position to zero stops tracking it
+- Portfolio: trade execution logic, weighted average cost, P&L calculations, edge cases (selling more than owned, buying with insufficient cash, selling at a loss, selling to zero including fractional quantities, simultaneous buys cannot overspend, no price available, buying an unwatched ticker adds it to the watchlist, selling an unwatched holding does not)
+- Valuation: a holding with no price gives `valuation_complete: false` and no snapshot; after a failed first Massive poll and a recovery, history contains no partial valuation
+- Tracked tickers: removing a held ticker from the watchlist keeps its price; a partial sale of an unwatched position keeps it tracked but unwatched; selling it to zero stops tracking it
 - LLM: structured output parsing handles all valid schemas, graceful handling of malformed responses, failed actions reported per action, mock mode responses
 - API routes: correct status codes, response shapes, error handling
 
