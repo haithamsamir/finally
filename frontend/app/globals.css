@@ -1,0 +1,36 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg: #0d1117;
+  --color-panel: #161b22;
+  --color-line: #30363d;
+  --color-fg: #e6edf3;
+  --color-muted: #7d8590;
+  --color-up: #3fb950;
+  --color-down: #f85149;
+  --color-accent: #ecad0a;
+  --color-blue: #209dd7;
+  --color-purple: #753991;
+  --font-sans: "Inter", "Segoe UI", system-ui, sans-serif;
+}
+
+body {
+  background: var(--color-bg);
+  color: var(--color-fg);
+  font-family: var(--font-sans);
+}
+
+.num { font-variant-numeric: tabular-nums; }
+
+@layer components {
+  .field {
+    @apply rounded border border-line bg-bg px-2 py-1 text-sm outline-none focus:border-blue;
+  }
+  .btn {
+    @apply rounded px-3 py-1 text-sm font-semibold text-white hover:brightness-110 focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
