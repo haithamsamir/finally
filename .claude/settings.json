@@ -1,0 +1,7 @@
+{
+  "enabledPlugins": {
+    "context7@anthropic-plugin-directory": true,
+    "frontend-design@anthropic-plugin-directory": true,
+    "playwright@claude-plugins-official": true
+  }
+}
